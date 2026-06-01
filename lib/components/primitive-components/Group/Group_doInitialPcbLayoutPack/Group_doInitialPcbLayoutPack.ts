@@ -11,6 +11,7 @@ import { type PcbComponent, length } from "circuit-json"
 import Debug from "debug"
 import { applyComponentConstraintClusters } from "./applyComponentConstraintClusters"
 import { applyPackOutput } from "./applyPackOutput"
+import { findBestPackOutputViaRouteFeedback } from "./findBestPackOutputViaRouteFeedback"
 import type { NormalComponent } from "lib/components/base-components/NormalComponent"
 
 const DEFAULT_MIN_GAP = "1mm"
@@ -36,6 +37,10 @@ export const Group_doInitialPcbLayoutPack = (group: Group) => {
 
   const gap = pcbPackGap ?? pcbGap ?? gapProp
   const gapMm = length.parse(gap ?? DEFAULT_MIN_GAP)
+
+  // "route_feedback" is a placement REFINEMENT, not a packer strategy: pack with
+  // a sane base strategy, then refine the placement from routing feedback.
+  const useRouteFeedback = packPlacementStrategy === "route_feedback"
 
   const chipMarginsMap: Record<
     string,
@@ -144,8 +149,9 @@ export const Group_doInitialPcbLayoutPack = (group: Group) => {
     ),
     // @ts-expect-error we're missing some pack order strategies
     orderStrategy: packOrderStrategy ?? "largest_to_smallest",
-    placementStrategy:
-      packPlacementStrategy ?? "minimum_sum_squared_distance_to_network",
+    placementStrategy: useRouteFeedback
+      ? "minimum_sum_squared_distance_to_network"
+      : (packPlacementStrategy ?? "minimum_sum_squared_distance_to_network"),
     minGap: gapMm,
     bounds,
   }
@@ -167,19 +173,32 @@ export const Group_doInitialPcbLayoutPack = (group: Group) => {
 
   let packOutput: PackOutput
   try {
-    const solver = new PackSolver2(packInput)
-    group.root?.emit("solver:started", {
-      type: "solver:started",
-      solverName: "PackSolver2",
-      solverParams: solver.getConstructorParams(),
-      componentName: group.getString(),
-    })
+    if (useRouteFeedback) {
+      // Refine the placement using routing feedback: pack, route, repulse
+      // movable parts off the routing-failure hotspots, re-pack, keep the best.
+      // Runs synchronously (the autorouter is CPU work) and returns the best
+      // PackOutput, which is committed below via the normal applyPackOutput.
+      packOutput = findBestPackOutputViaRouteFeedback({
+        baseCircuitJson: filteredCircuitJson,
+        packInput,
+        globalTransform: group._computePcbGlobalTransformBeforeLayout(),
+        log: (m) => debug(m),
+      })
+    } else {
+      const solver = new PackSolver2(packInput)
+      group.root?.emit("solver:started", {
+        type: "solver:started",
+        solverName: "PackSolver2",
+        solverParams: solver.getConstructorParams(),
+        componentName: group.getString(),
+      })
 
-    solver.solve()
+      solver.solve()
 
-    packOutput = {
-      ...packInput,
-      components: solver.packedComponents,
+      packOutput = {
+        ...packInput,
+        components: solver.packedComponents,
+      }
     }
   } catch (error) {
     group.root?.emit("packing:error", {
